@@ -57,7 +57,7 @@ def init_local_db():
         CREATE TABLE IF NOT EXISTS people (
             serial_no INTEGER PRIMARY KEY AUTOINCREMENT,
             full_name TEXT NOT NULL,
-            contact_number TEXT NOT NULL UNIQUE,
+            contact_number TEXT NOT NULL,
             future_updates TEXT NOT NULL DEFAULT 'Interested',
             created_at TEXT NOT NULL,
             created_by TEXT NOT NULL DEFAULT 'Local Tester'
@@ -90,7 +90,7 @@ def init_local_db():
             registered_at TEXT NOT NULL,
             registered_by TEXT NOT NULL,
             reg_id TEXT NOT NULL DEFAULT '',
-            UNIQUE(event_name, event_date, contact_number)
+            UNIQUE(event_serial_no, person_serial_no)
         )
         """
     )
@@ -104,6 +104,57 @@ def init_local_db():
         counters[event_serial_no] = counters.get(event_serial_no, 0) + 1
         if not current_reg_id:
             cur.execute("UPDATE event_registrations SET reg_id=? WHERE serial_no=?", (f"REG-{counters[event_serial_no]:03d}", serial_no))
+    # Migrate older People tables: mobile numbers are no longer unique.
+    people_cols = {row[1] for row in cur.execute("PRAGMA table_info(people)").fetchall()}
+    if "created_by" not in people_cols:
+        cur.execute("ALTER TABLE people ADD COLUMN created_by TEXT NOT NULL DEFAULT 'Local Tester'")
+    for idx in cur.execute("PRAGMA index_list(people)").fetchall():
+        if idx[2]:  # unique index
+            idx_cols = [r[2] for r in cur.execute(f'PRAGMA index_info("{idx[1]}")').fetchall()]
+            if idx_cols == ["contact_number"]:
+                cur.execute("""
+                    CREATE TABLE people_new (
+                        serial_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                        full_name TEXT NOT NULL,
+                        contact_number TEXT NOT NULL,
+                        future_updates TEXT NOT NULL DEFAULT 'Interested',
+                        created_at TEXT NOT NULL,
+                        created_by TEXT NOT NULL DEFAULT 'Local Tester'
+                    )
+                """)
+                cur.execute("INSERT INTO people_new (serial_no, full_name, contact_number, future_updates, created_at, created_by) SELECT serial_no, full_name, contact_number, future_updates, created_at, created_by FROM people")
+                cur.execute("DROP TABLE people")
+                cur.execute("ALTER TABLE people_new RENAME TO people")
+                break
+
+    # A shared family mobile must not block two different people from registering.
+    old_reg_unique = False
+    for idx in cur.execute("PRAGMA index_list(event_registrations)").fetchall():
+        if idx[2]:
+            idx_cols = [r[2] for r in cur.execute(f'PRAGMA index_info("{idx[1]}")').fetchall()]
+            if idx_cols == ["event_name", "event_date", "contact_number"]:
+                old_reg_unique = True
+                break
+    if old_reg_unique:
+        cur.execute("DROP INDEX IF EXISTS idx_event_reg_event_regid")
+        cur.execute("""
+            CREATE TABLE event_registrations_new (
+                serial_no INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_serial_no INTEGER NOT NULL,
+                event_name TEXT NOT NULL,
+                event_date TEXT NOT NULL,
+                person_serial_no INTEGER NOT NULL,
+                full_name TEXT NOT NULL,
+                contact_number TEXT NOT NULL,
+                registered_at TEXT NOT NULL,
+                registered_by TEXT NOT NULL,
+                reg_id TEXT NOT NULL DEFAULT '',
+                UNIQUE(event_serial_no, person_serial_no)
+            )
+        """)
+        cur.execute("INSERT INTO event_registrations_new (serial_no, event_serial_no, event_name, event_date, person_serial_no, full_name, contact_number, registered_at, registered_by, reg_id) SELECT serial_no, event_serial_no, event_name, event_date, person_serial_no, full_name, contact_number, registered_at, registered_by, reg_id FROM event_registrations")
+        cur.execute("DROP TABLE event_registrations")
+        cur.execute("ALTER TABLE event_registrations_new RENAME TO event_registrations")
     cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_event_reg_event_regid ON event_registrations(event_serial_no, reg_id)")
 
     cur.execute("SELECT COUNT(*) FROM users")
@@ -141,7 +192,7 @@ def init_cloud_db():
                 CREATE TABLE IF NOT EXISTS `people` (
                     `serial_no` INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
                     `full_name` VARCHAR(150) NOT NULL,
-                    `contact_number` VARCHAR(20) NOT NULL UNIQUE,
+                    `contact_number` VARCHAR(20) NOT NULL,
                     `future_updates` VARCHAR(30) NOT NULL DEFAULT 'Interested',
                     `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     `created_by` VARCHAR(150) NOT NULL DEFAULT 'Local Tester'
@@ -174,7 +225,7 @@ def init_cloud_db():
                     `registered_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     `registered_by` VARCHAR(150) NOT NULL,
                     `reg_id` VARCHAR(20) NOT NULL DEFAULT '',
-                    UNIQUE KEY `uniq_ev_reg` (`event_name`, `event_date`, `contact_number`)
+                    UNIQUE KEY `uniq_ev_person` (`event_serial_no`, `person_serial_no`)
                 )
                 """
             )
@@ -192,6 +243,33 @@ def init_cloud_db():
             cur.execute("SHOW INDEX FROM `event_registrations` WHERE Key_name = 'idx_event_reg_event_regid'")
             if not cur.fetchone():
                 cur.execute("CREATE UNIQUE INDEX `idx_event_reg_event_regid` ON `event_registrations` (`event_serial_no`, `reg_id`)")
+
+            # Remove any legacy UNIQUE index on people.contact_number.
+            cur.execute("SHOW INDEX FROM `people`")
+            people_indexes = {}
+            for row in cur.fetchall():
+                key_name, non_unique, seq, col_name = row[2], row[1], row[3], row[4]
+                people_indexes.setdefault(key_name, {"unique": non_unique == 0, "cols": []})["cols"].append((seq, col_name))
+            for key_name, meta in people_indexes.items():
+                cols = [c for _, c in sorted(meta["cols"])]
+                if key_name != "PRIMARY" and meta["unique"] and cols == ["contact_number"]:
+                    cur.execute(f"ALTER TABLE `people` DROP INDEX `{key_name}`")
+
+            # Replace the legacy event/mobile uniqueness rule with event/person uniqueness.
+            cur.execute("SHOW INDEX FROM `event_registrations`")
+            reg_indexes = {}
+            for row in cur.fetchall():
+                key_name, non_unique, seq, col_name = row[2], row[1], row[3], row[4]
+                reg_indexes.setdefault(key_name, {"unique": non_unique == 0, "cols": []})["cols"].append((seq, col_name))
+            has_person_unique = False
+            for key_name, meta in reg_indexes.items():
+                cols = [c for _, c in sorted(meta["cols"])]
+                if key_name != "PRIMARY" and meta["unique"] and cols == ["event_serial_no", "person_serial_no"]:
+                    has_person_unique = True
+                if key_name != "PRIMARY" and meta["unique"] and cols == ["event_name", "event_date", "contact_number"]:
+                    cur.execute(f"ALTER TABLE `event_registrations` DROP INDEX `{key_name}`")
+            if not has_person_unique:
+                cur.execute("CREATE UNIQUE INDEX `uniq_ev_person` ON `event_registrations` (`event_serial_no`, `person_serial_no`)")
 
             cur.execute("SELECT COUNT(*) FROM `users`")
             if cur.fetchone()[0] == 0:
@@ -546,10 +624,7 @@ def add_person_dialog():
                     st.success("Person added to the directory. Select them for registration.")
                     st.rerun()
                 except Exception as exc:
-                    if "UNIQUE" in str(exc).upper() or "DUPLICATE" in str(exc).upper():
-                        st.error("This contact number is already in the People directory.")
-                    else:
-                        st.error(f"Unable to add person: {exc}")
+                    st.error(f"Unable to add person: {exc}")
 
 
 # Per-record actions shared by People, Events and Registration Log.
@@ -607,7 +682,7 @@ def record_action_dialog(kind, record_id, mode):
             submitted = st.form_submit_button("Save", type="primary", use_container_width=True)
             if submitted:
                 mobile = clean_phone(mobile)
-                if not name.strip() or len(mobile) < 10:
+                if not name.strip() or len(mobile) != 10:
                     st.error("Enter a name and valid 10-digit contact number.")
                 else:
                     execute_write("UPDATE people SET full_name = ?, contact_number = ?, future_updates = ? WHERE serial_no = ?", (name.strip(), mobile, updates, int(record_id)), "UPDATE `people` SET `full_name`=%s, `contact_number`=%s, `future_updates`=%s WHERE `serial_no`=%s", (name.strip(), mobile, updates, int(record_id)))
@@ -836,7 +911,7 @@ if selected_tab == "People":
                 clean_mob = clean_phone(p_mobile)
                 if not clean_name:
                     st.error("Full Name is required.")
-                elif len(clean_mob) < 10:
+                elif len(clean_mob) != 10:
                     st.error("Please enter a valid 10-digit Contact Number.")
                 else:
                     try:
@@ -852,15 +927,7 @@ if selected_tab == "People":
                             f"Person registered! Serial No: **{new_sr}** | Name: **{clean_name}** ({clean_mob})"
                         )
                     except Exception as exc:
-                        if (
-                            "UNIQUE" in str(exc).upper()
-                            or "DUPLICATE" in str(exc).upper()
-                        ):
-                            st.warning(
-                                f"Contact number {clean_mob} is already registered in the People directory."
-                            )
-                        else:
-                            st.error(f"Error saving person: {exc}")
+                        st.error(f"Error saving person: {exc}")
 
         df_people = query_df(
             "SELECT serial_no, full_name, contact_number, future_updates, created_at, created_by FROM people ORDER BY serial_no DESC",
@@ -925,7 +992,7 @@ if selected_tab == "People":
                                     except Exception:
                                         skipped += 1
                             st.success(
-                                f"Import complete: {added} added, {skipped} duplicates/skipped."
+                                f"Import complete: {added} added, {skipped} invalid or skipped."
                             )
                             st.rerun()
                         except Exception as e:
@@ -1172,7 +1239,7 @@ if selected_tab == "Registrations":
                                 or "DUPLICATE" in str(exc).upper()
                             ):
                                 st.warning(
-                                    f"**{p_nm}** ({p_mob}) is already registered for **{ev_nm}** on **{format_display_date(ev_dt)}**."
+                                    f"**{p_nm}** is already registered for **{ev_nm}** on **{format_display_date(ev_dt)}**."
                                 )
                             else:
                                 st.error(f"Registration error: {exc}")
